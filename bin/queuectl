@@ -1,0 +1,198 @@
+#!/usr/bin/env node
+import { spawn, fork } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { fileURLToPath } from 'node:url';
+import chalk from 'chalk';
+import { enqueueJob, listJobs, listDlq, retryDlqJob, getStatus, setConfig, getConfig, initDb, setStopAll } from '../src/core.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(__dirname, '..');
+const pidDir = path.join(root, '.queuectl');
+const pidFile = path.join(pidDir, 'workers.json');
+
+function parseOptions(argv) {
+  const opts = { _: [] };
+  let i = 0;
+  while (i < argv.length) {
+    const a = argv[i];
+    if (a.startsWith('--')) {
+      const k = a.slice(2);
+      const v = argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[i + 1] : true;
+      opts[k] = v;
+      i += v === true ? 1 : 2;
+    } else { opts._.push(a); i++; }
+  }
+  return opts;
+}
+
+function printTable(rows, headers, truncateCols = {}) {
+  if (!rows || rows.length === 0) { console.log('No rows.'); return; }
+  const cols = headers.map(h => h.key);
+  const widths = {};
+  cols.forEach(c => widths[c] = Math.min(40, Math.max(c.length, ...rows.map(r => String(r[c] ?? '').length))));
+  const head = headers.map(h => String(h.title).padEnd(widths[h.key])).join('  ');
+  console.log(chalk.bold(head));
+  rows.forEach(r => {
+    const line = headers.map(h => {
+      let s = String(r[h.key] ?? '');
+      const max = truncateCols[h.key] ?? widths[h.key];
+      if (s.length > max) s = s.slice(0, max - 1) + '…';
+      return s.padEnd(widths[h.key]);
+    }).join('  ');
+    console.log(line);
+  });
+}
+
+async function startWorkers(n) {
+  if (!fs.existsSync(pidDir)) fs.mkdirSync(pidDir);
+  const list = fs.existsSync(pidFile) ? JSON.parse(fs.readFileSync(pidFile, 'utf8')) : [];
+  for (let i = 0; i < n; i++) {
+    const p = fork(path.join(root, 'src', 'worker.js'), [], { detached: true, stdio: 'ignore' });
+    p.unref();
+    list.push({ pid: p.pid, started_at: new Date().toISOString() });
+    console.log(`Started worker PID ${p.pid}`);
+  }
+  fs.writeFileSync(pidFile, JSON.stringify(list, null, 2));
+}
+
+async function stopWorkers() {
+  if (!fs.existsSync(pidFile)) { console.log('No running workers.'); return; }
+  const list = JSON.parse(fs.readFileSync(pidFile, 'utf8'));
+  await setStopAll(true);
+  let alive = 0;
+  for (const w of list) {
+    try { process.kill(w.pid, 'SIGTERM'); } catch {}
+  }
+  await new Promise(r => setTimeout(r, 500));
+  for (const w of list) {
+    try { process.kill(w.pid, 0); alive++; } catch {}
+  }
+  fs.rmSync(pidFile, { force: true });
+  await setStopAll(false);
+  console.log(`Stopped workers. ${alive ? `${alive} were still alive; OS will reap if they exit later.` : ''}`);
+}
+
+async function main() {
+  const args = parseOptions(process.argv.slice(2));
+  const cmd = args._[0];
+
+  if (cmd === 'init-db') { await initDb(); console.log('DB initialized.'); return; }
+
+  if (cmd === 'enqueue') {
+    const json = args._[1] ? args._[1] : '';
+    if (!json) return console.error('Provide job JSON: queuectl enqueue \'{"id":"job1","command":"echo hi"}\'');
+    const job = JSON.parse(json);
+    await enqueueJob(job);
+    console.log('Enqueued:', job.id);
+    return;
+  }
+
+  if (cmd === 'worker') {
+    const sub = args._[1];
+    if (sub === 'start') {
+      const n = Number(args.count || 1);
+      await startWorkers(n);
+      return;
+    }
+    if (sub === 'stop') { await stopWorkers(); return; }
+  }
+
+  if (cmd === 'status') {
+    const s = await getStatus();
+    printTable([s], [
+      { key: 'pending', title: 'PENDING' },
+      { key: 'processing', title: 'PROCESS' },
+      { key: 'failed', title: 'FAILED' },
+      { key: 'completed', title: 'DONE' },
+      { key: 'dead', title: 'DEAD' },
+      { key: 'workers', title: 'WORKERS' },
+      { key: 'cfg', title: 'CONFIG' }
+    ], { cfg: 40 });
+    return;
+  }
+
+  if (cmd === 'list') {
+    const state = args.state;
+    const rows = await listJobs(state);
+    printTable(rows, [
+      { key: 'id', title: 'id' },
+      { key: 'command', title: 'command' },
+      { key: 'state', title: 'state' },
+      { key: 'attempts', title: 'attempts' },
+      { key: 'max_retries', title: 'max_retries' },
+      { key: 'created_at', title: 'created_at' },
+      { key: 'updated_at', title: 'updated_at' },
+      { key: 'next_run_at', title: 'next_run_at' },
+      { key: 'last_error', title: 'last_error' },
+      { key: 'locked_by', title: 'locked_by' }
+    ], { command: 30, last_error: 40 });
+    return;
+  }
+
+  if (cmd === 'dlq') {
+    const sub = args._[1];
+    if (sub === 'list') {
+      const rows = await listDlq();
+      printTable(rows, [
+        { key: 'id', title: 'id' },
+        { key: 'command', title: 'command' },
+        { key: 'attempts', title: 'attempts' },
+        { key: 'last_error', title: 'last_error' },
+        { key: 'updated_at', title: 'updated_at' }
+      ], { command: 30, last_error: 40 });
+      return;
+    }
+    if (sub === 'retry') {
+      const id = args._[2];
+      if (!id) return console.error('Usage: queuectl dlq retry <id>');
+      await retryDlqJob(id);
+      console.log('Moved back to pending:', id);
+      return;
+    }
+  }
+
+  if (cmd === 'config') {
+    const sub = args._[1];
+    if (sub === 'get') {
+      const k = args._[2];
+      const v = await getConfig(k);
+      console.log(v);
+      return;
+    }
+    if (sub === 'set') {
+      const k = args._[2]; const v = args._[3];
+      if (!k || v === undefined) return console.error('Usage: queuectl config set <key> <value>');
+      await setConfig(k, v);
+      console.log('OK');
+      return;
+    }
+  }
+
+  if (cmd === 'demo') {
+    await initDb();
+    await enqueueJob({ id: 'job1', command: 'node -e "console.log(1+1)"' });
+    await enqueueJob({ id: 'job2', command: 'bash -lc "sleep 2 && echo hi"' });
+    await enqueueJob({ id: 'bad', command: 'does_not_exist' });
+    await startWorkers(2);
+    console.log('Demo running. Try: queuectl status | queuectl list | queuectl dlq list');
+    return;
+  }
+
+  console.log(`
+queuectl commands:
+  queuectl init-db
+  queuectl enqueue '{"id":"job1","command":"echo hi"}'
+  queuectl worker start --count 3
+  queuectl worker stop
+  queuectl status
+  queuectl list [--state pending|processing|completed|failed|dead]
+  queuectl dlq list
+  queuectl dlq retry <id>
+  queuectl config get <key>
+  queuectl config set <key> <value>
+  `);
+}
+
+main().catch(e => { console.error(e); process.exit(1); });
